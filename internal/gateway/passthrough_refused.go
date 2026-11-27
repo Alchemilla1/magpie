@@ -2,7 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
-	"strconv"
+	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/lazyre"
@@ -63,33 +63,39 @@ func withoutPassthroughIf(body []byte, drop func(field string) bool) ([]byte, bo
 	if !gjson.ValidBytes(body) {
 		return body, false
 	}
-	n := int(gjson.GetBytes(body, "input.#").Int())
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() || input.Index <= 0 {
+		return body, false
+	}
 	type cut struct {
 		at, end int
 		with    []byte
 	}
 	var cuts []cut
-	for i := 0; i < n; i++ {
-		item := gjson.GetBytes(body, "input."+strconv.Itoa(i))
-		pt := gjson.GetBytes(body, "input."+strconv.Itoa(i)+"."+passthroughKey)
-		if !pt.Exists() || pt.Index <= 0 || item.Index <= 0 {
-			continue
+	dropAll := drop("")
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.Index <= 0 || !strings.Contains(item.Raw, passthroughKey) {
+			return true
 		}
-		if drop("") {
+		pt := item.Get(passthroughKey)
+		if !pt.Exists() || pt.Index <= item.Index {
+			return true
+		}
+		if dropAll {
 			var m map[string]json.RawMessage
 			if json.Unmarshal([]byte(item.Raw), &m) != nil {
-				continue
+				return true
 			}
 			delete(m, passthroughKey)
 			nb, err := json.Marshal(m)
 			if err != nil {
-				continue
+				return true
 			}
 			cuts = append(cuts, cut{item.Index, item.Index + len(item.Raw), nb})
-			continue
+			return true
 		}
 		if !pt.IsObject() {
-			continue
+			return true
 		}
 		// the members kept as they were written, in their order
 		nb := []byte{'{'}
@@ -106,38 +112,76 @@ func withoutPassthroughIf(body []byte, drop func(field string) bool) ([]byte, bo
 			return true
 		})
 		if !had {
-			continue
+			return true
 		}
 		nb = append(nb, '}')
 		cuts = append(cuts, cut{pt.Index, pt.Index + len(pt.Raw), nb})
-	}
+		return true
+	})
 	if len(cuts) == 0 {
 		return body, false
 	}
-	// from the last, so each earlier cut's offsets still hold
-	out := body
-	for i := len(cuts) - 1; i >= 0; i-- {
-		c := cuts[i]
-		nb := make([]byte, 0, len(out)-(c.end-c.at)+len(c.with))
-		nb = append(nb, out[:c.at]...)
-		nb = append(nb, c.with...)
-		out = append(nb, out[c.end:]...)
+	size := len(body)
+	for _, c := range cuts {
+		size += len(c.with) - (c.end - c.at)
 	}
+	out := make([]byte, 0, size)
+	pos := 0
+	for _, c := range cuts {
+		out = append(out, body[pos:c.at]...)
+		out = append(out, c.with...)
+		pos = c.end
+	}
+	out = append(out, body[pos:]...)
 	return out, true
+}
+
+func (s *Server) refusedPassthroughFields(providerID string, proto provider.Protocol) (all bool, fields map[string]struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.unfit) == 0 {
+		return false, nil
+	}
+	prefix := providerID + "\x00" + passthroughRefused("")
+	suffix := "\x00" + string(proto)
+	for k, v := range s.unfit {
+		if !v || len(k) < len(prefix)+len(suffix) {
+			continue
+		}
+		if !strings.HasPrefix(k, prefix) || !strings.HasSuffix(k, suffix) {
+			continue
+		}
+		rest := k[len(prefix) : len(k)-len(suffix)]
+		if rest == "" {
+			return true, nil
+		}
+		if rest[0] == '.' && len(rest) > 1 {
+			if fields == nil {
+				fields = make(map[string]struct{})
+			}
+			fields[rest[1:]] = struct{}{}
+		}
+	}
+	return false, fields
 }
 
 // withoutRefusedPassthrough is body without the passthrough members
 // providerID turned away before.
 func (s *Server) withoutRefusedPassthrough(providerID string, proto provider.Protocol, body []byte) []byte {
-	if proto != provider.Responses || !bodyHas(body, passthroughKey) {
+	if proto != provider.Responses {
 		return body
 	}
-	if !s.fits(providerID, passthroughRefused(""), proto) {
+	dropAll, fields := s.refusedPassthroughFields(providerID, proto)
+	if !dropAll && len(fields) == 0 || !bodyHas(body, passthroughKey) {
+		return body
+	}
+	if dropAll {
 		b, _ := withoutPassthrough(body, "")
 		return b
 	}
 	b, _ := withoutPassthroughIf(body, func(f string) bool {
-		return f != "" && !s.fits(providerID, passthroughRefused(f), proto)
+		_, ok := fields[f]
+		return ok
 	})
 	return b
 }

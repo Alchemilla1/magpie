@@ -131,3 +131,78 @@ func TestWithoutPassthrough(t *testing.T) {
 		t.Fatalf("withoutUnreadable: %v %s", ok, b2)
 	}
 }
+
+func TestWithoutPassthroughOffsets(t *testing.T) {
+	body := []byte("{\n  \"instructions\": \"prefix — café\",\n  \"input\": [\n" +
+		"    {\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"first — café\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"t1\",\"content_token_count\":[3]}},\n" +
+		"    {\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]},\n" +
+		"    {\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"third\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"t2\",\"content_token_count\":[1],\"extra\":true}}\n" +
+		"  ]\n}")
+	b, ok := withoutPassthrough(body, "content_token_count")
+	if !ok || !json.Valid(b) || passthroughHas(b, "content_token_count") {
+		t.Fatalf("strip field failed: ok=%v body=%s", ok, b)
+	}
+	want := strings.NewReplacer(`,"content_token_count":[3]`, "", `,"content_token_count":[1]`, "").Replace(string(body))
+	if string(b) != want {
+		t.Fatalf("got  %s\nwant %s", b, want)
+	}
+	all, ok := withoutPassthrough(body, "")
+	if !ok || !json.Valid(all) || strings.Contains(string(all), passthroughKey) || gjson.GetBytes(all, "input.#").Int() != 3 {
+		t.Fatalf("strip whole failed: ok=%v body=%s", ok, all)
+	}
+}
+
+func TestWithoutRefusedPassthroughSkipsUnrefusedProvider(t *testing.T) {
+	s := New()
+	body := []byte(strings.Replace(passthroughTurn, "%s", "gpt-6", 1))
+	allocs := testing.AllocsPerRun(5, func() {
+		out := s.withoutRefusedPassthrough("codex", provider.Responses, body)
+		if len(out) != len(body) {
+			t.Fatalf("changed body: %d vs %d", len(out), len(body))
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("withoutRefusedPassthrough allocated %.0f times with no refusal recorded", allocs)
+	}
+}
+
+func BenchmarkWithoutPassthroughLarge(b *testing.B) {
+	itemWithPT := `{"type":"message","role":"user","content":[{"type":"input_text","text":"` + strings.Repeat("abcdefghij", 400) + `"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1","content_token_count":[3]}}`
+	itemPlain := `{"type":"function_call_output","call_id":"c1","output":"` + strings.Repeat("0123456789", 400) + `"}`
+	var sb strings.Builder
+	sb.WriteString(`{"model":"gpt-6","stream":true,"input":[`)
+	for i := range 800 {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		if i%2 == 0 {
+			sb.WriteString(itemWithPT)
+		} else {
+			sb.WriteString(itemPlain)
+		}
+	}
+	sb.WriteString(`]}`)
+	body := []byte(sb.String())
+
+	b.Run("no-refusal", func(b *testing.B) {
+		s := New()
+		b.SetBytes(int64(len(body)))
+		b.ResetTimer()
+		for range b.N {
+			out := s.withoutRefusedPassthrough("codex", provider.Responses, body)
+			if len(out) != len(body) {
+				b.Fatalf("unexpected change: %d vs %d", len(out), len(body))
+			}
+		}
+	})
+	b.Run("drop-field", func(b *testing.B) {
+		b.SetBytes(int64(len(body)))
+		b.ResetTimer()
+		for range b.N {
+			out, ok := withoutPassthrough(body, "content_token_count")
+			if !ok || len(out) >= len(body) {
+				b.Fatalf("expected stripped body: ok=%v len=%d", ok, len(out))
+			}
+		}
+	})
+}
