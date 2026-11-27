@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -308,23 +309,266 @@ func codexInstructions(model string) string {
 // the sampling knobs, explicit cache options and any service tier but
 // Fast's ("fast" sent as "priority") and Ultrafast's.
 func codexBody(body []byte) []byte {
+	rawTop, ok := splitJSONObject(body)
+	if !ok {
+		return codexBodySlow(body)
+	}
+	for _, k := range []string{"max_output_tokens", "max_completion_tokens", "temperature", "top_p", "previous_response_id", "user", "safety_identifier", "prompt_cache_options"} {
+		delete(rawTop, k)
+	}
+	if rawTier, exists := rawTop["service_tier"]; exists {
+		var tier string
+		if json.Unmarshal(rawTier, &tier) == nil {
+			if tier == "fast" {
+				tier = "priority"
+				rawTop["service_tier"] = json.RawMessage(`"priority"`)
+			}
+			if tier != "priority" && tier != "ultrafast" {
+				delete(rawTop, "service_tier")
+			}
+		} else {
+			delete(rawTop, "service_tier")
+		}
+	}
+	var model string
+	if v := rawTop["model"]; len(v) > 0 {
+		_ = json.Unmarshal(v, &model)
+	}
+	var own string
+	if v := rawTop["instructions"]; len(v) > 0 {
+		_ = json.Unmarshal(v, &own)
+	}
+	var cacheKey string
+	if v := rawTop["prompt_cache_key"]; len(v) > 0 {
+		_ = json.Unmarshal(v, &cacheKey)
+	}
+	var reasoning map[string]any
+	if v := rawTop["reasoning"]; len(v) > 0 {
+		_ = decodeUseNumber(v, &reasoning)
+	}
+
+	var items []json.RawMessage
+	if rawIn, exists := rawTop["input"]; exists && len(rawIn) > 0 {
+		switch rawIn[0] {
+		case '"':
+			var s string
+			if json.Unmarshal(rawIn, &s) == nil {
+				b, err := json.Marshal(map[string]any{"type": "message", "role": "user",
+					"content": []any{map[string]any{"type": "input_text", "text": s}}})
+				if err != nil {
+					return codexBodySlow(body)
+				}
+				items = []json.RawMessage{b}
+			}
+		case '[':
+			arr, ok := splitJSONArray(rawIn)
+			if !ok {
+				return codexBodySlow(body)
+			}
+			items = arr
+		}
+	}
+
+	outItems, info, ok := codexInputRaw(items)
+	if !ok {
+		return codexBodySlow(body)
+	}
+
+	if cacheKey == "" {
+		if k := conversationKeyRaw(own, outItems); k != "" {
+			if b, err := json.Marshal(k); err == nil {
+				rawTop["prompt_cache_key"] = b
+			}
+		}
+	}
+
+	lite := strings.TrimSpace(own) == "" && (reasoning["context"] == "all_turns" || info.hasAdditional)
+	codex := ""
+	if !lite {
+		codex = codexInstructions(model)
+	}
+	var prepend []json.RawMessage
+	if strings.TrimSpace(own) != "" {
+		if firstLine(own) == firstLine(codex) {
+			codex = own
+		} else if b, err := json.Marshal(DeveloperMessage(own)); err == nil {
+			prepend = append(prepend, b)
+		}
+	}
+	if codex != "" && InstructionsAfterInput(model) {
+		if b, err := json.Marshal(DeveloperMessage(codex)); err == nil {
+			prepend = append([]json.RawMessage{b}, prepend...)
+		}
+		codex = ""
+		delete(rawTop, "instructions")
+	}
+	if len(prepend) > 0 {
+		combined := make([]json.RawMessage, 0, len(prepend)+len(outItems))
+		combined = append(combined, prepend...)
+		combined = append(combined, outItems...)
+		outItems = combined
+		for i := range info.toolItems {
+			info.toolItems[i].outIdx += len(prepend)
+		}
+	}
+	if codex != "" {
+		if b, err := json.Marshal(codex); err == nil {
+			rawTop["instructions"] = b
+		}
+	}
+	rawTop["store"] = json.RawMessage("false")
+	rawTop["stream"] = json.RawMessage("true")
+	rawTop["tool_choice"] = json.RawMessage(`"auto"`)
+
+	var topTools []any
+	toolsNonList := false
+	toolsChanged := false
+	if rawTools, exists := rawTop["tools"]; exists && len(rawTools) > 0 && string(rawTools) != "null" {
+		if rawTools[0] == '[' {
+			if decodeUseNumber(rawTools, &topTools) != nil {
+				return codexBodySlow(body)
+			}
+		} else {
+			toolsNonList = true
+		}
+	}
+
+	// declareSearch (when input replays web_search_call)
+	if info.hasWebSearch && !toolsNonList {
+		declared := declaresSearch(topTools)
+		offered := len(topTools) > 0
+		firstAddIdx := -1
+		for i := range info.toolItems {
+			ti := &info.toolItems[i]
+			if ti.typ != "additional_tools" {
+				continue
+			}
+			ts, _ := ti.m["tools"].([]any)
+			if declaresSearch(ts) {
+				declared = true
+				break
+			}
+			offered = offered || len(ts) > 0
+			if firstAddIdx < 0 {
+				firstAddIdx = i
+			}
+		}
+		if !declared {
+			isLite := firstAddIdx >= 0 || reasoning["context"] == "all_turns"
+			switch {
+			case firstAddIdx >= 0:
+				ti := &info.toolItems[firstAddIdx]
+				have, _ := ti.m["tools"].([]any)
+				ti.m["tools"] = append(have, cachedSearch())
+				ti.dirty = true
+			case isLite:
+				if b, err := json.Marshal(map[string]any{"type": "additional_tools", "role": "developer",
+					"tools": []any{cachedSearch()}}); err == nil {
+					outItems = append([]json.RawMessage{b}, outItems...)
+					for i := range info.toolItems {
+						info.toolItems[i].outIdx++
+					}
+				}
+			default:
+				topTools = append(topTools, cachedSearch())
+				toolsChanged = true
+			}
+			if !offered {
+				rawTop["tool_choice"] = json.RawMessage(`"none"`)
+			}
+		}
+	}
+
+	// codexToolNames + codexToolStrict on top-level tools and tool-carrying input items
+	if len(topTools) > 0 {
+		tm := map[string]any{"tools": topTools}
+		if codexToolNames(tm) {
+			toolsChanged = true
+		}
+		if codexToolStrict(tm) {
+			toolsChanged = true
+		}
+		if toolsChanged {
+			if b, err := json.Marshal(tm["tools"]); err == nil {
+				rawTop["tools"] = b
+			}
+		}
+	} else if toolsChanged {
+		if b, err := json.Marshal(topTools); err == nil {
+			rawTop["tools"] = b
+		}
+	}
+	for i := range info.toolItems {
+		ti := &info.toolItems[i]
+		ts, _ := ti.m["tools"].([]any)
+		if len(ts) > 0 {
+			tm := map[string]any{"tools": ts}
+			if codexToolNames(tm) {
+				ti.dirty = true
+			}
+			if codexToolStrict(tm) {
+				ti.dirty = true
+			}
+		}
+		if ti.dirty {
+			if b, err := json.Marshal(ti.m); err == nil {
+				outItems[ti.outIdx] = b
+			}
+		}
+	}
+
+	if _, ok := rawTop["parallel_tool_calls"]; !ok {
+		rawTop["parallel_tool_calls"] = json.RawMessage("true")
+	}
+	if _, ok := rawTop["text"]; !ok {
+		rawTop["text"] = json.RawMessage(`{"verbosity":"medium"}`)
+	}
+
+	effort, _ := reasoning["effort"].(string)
+	reasoningChanged := false
+	if effort == "ultra" {
+		reasoning["effort"] = "max"
+		reasoningChanged = true
+	}
+	if effort == "none" {
+		delete(rawTop, "include")
+	} else {
+		if reasoning != nil && !lite {
+			if _, ok := reasoning["summary"]; !ok {
+				reasoning["summary"] = "auto"
+				reasoningChanged = true
+			}
+		}
+		var include []any
+		if v := rawTop["include"]; len(v) > 0 {
+			_ = decodeUseNumber(v, &include)
+		}
+		if !containsAny(include, "reasoning.encrypted_content") {
+			include = append(include, "reasoning.encrypted_content")
+			if b, err := json.Marshal(include); err == nil {
+				rawTop["include"] = b
+			}
+		}
+	}
+	if reasoningChanged {
+		if b, err := json.Marshal(reasoning); err == nil {
+			rawTop["reasoning"] = b
+		}
+	}
+
+	return assembleCodexBody(rawTop, outItems)
+}
+
+func codexBodySlow(body []byte) []byte {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var m map[string]any
 	if dec.Decode(&m) != nil || m == nil {
 		return body
 	}
-	// prompt_cache_options, which pi-ai sends as {"mode":"explicit"}: the
-	// ChatGPT backend turns it away on every model it serves ("is not
-	// supported on this model", 400, tried 2026-10-14 on gpt-5.5,
-	// gpt-5.6-sol, gpt-6-sol, gpt-6-astra and gpt-6-luna, #2154); its
-	// cache follows the session-id header instead (#1473)
 	for _, k := range []string{"max_output_tokens", "max_completion_tokens", "temperature", "top_p", "previous_response_id", "user", "safety_identifier", "prompt_cache_options"} {
 		delete(m, k)
 	}
-	// Codex's Fast mode sends "priority", its Ultrafast "ultrafast"; its
-	// older word for Fast, "fast", goes as Codex sends it (Archivemylife
-	// on X); any other tier stays out
 	if m["service_tier"] == "fast" {
 		m["service_tier"] = "priority"
 	}
@@ -344,12 +588,6 @@ func codexBody(body []byte) []byte {
 			m["prompt_cache_key"] = k
 		}
 	}
-
-	// the client's instructions go first as a developer message, Codex's
-	// in their place — unless they are Codex's, from Codex itself. A
-	// Responses Lite turn (Codex 0.165 on) carries its system prompt as
-	// developer items in input and no instructions at all; Codex's added
-	// to it sent the prompt twice, ~4K more input tokens a request
 	lite := strings.TrimSpace(own) == "" && codexLite(m, input)
 	codex := ""
 	if !lite {
@@ -363,9 +601,6 @@ func codexBody(body []byte) []byte {
 		}
 	}
 	if codex != "" && InstructionsAfterInput(model) {
-		// GPT-6.2 reads top-level instructions after the input, so they
-		// went uncached every turn; they go first in the input, where
-		// Codex puts its own (BaseInstructionsFragment)
 		input = append([]any{DeveloperMessage(codex)}, input...)
 		codex = ""
 		delete(m, "instructions")
@@ -381,11 +616,7 @@ func codexBody(body []byte) []byte {
 	m["stream"] = true
 	m["tool_choice"] = "auto"
 	declareSearch(m, false)
-	// a call's name the backend refuses, in a history another provider's
-	// model wrote, turned the whole request away (codex_names.go)
 	codexToolNames(m)
-	// and a tool's schema the backend's strict mode can't compile, a
-	// oneOf above all, turned it away too (codex_strict.go)
 	codexToolStrict(m)
 	if _, ok := m["parallel_tool_calls"]; !ok {
 		m["parallel_tool_calls"] = true
@@ -393,9 +624,6 @@ func codexBody(body []byte) []byte {
 	if _, ok := m["text"]; !ok {
 		m["text"] = map[string]any{"verbosity": "medium"}
 	}
-
-	// reasoning, and its encrypted content to carry across turns, unless
-	// it is turned off; "ultra" is Codex CLI's name for sending "max"
 	reasoning, _ := m["reasoning"].(map[string]any)
 	effort, _ := reasoning["effort"].(string)
 	if effort == "ultra" {
@@ -420,6 +648,429 @@ func codexBody(body []byte) []byte {
 		return body
 	}
 	return out
+}
+
+type codexToolItem struct {
+	outIdx int
+	typ    string
+	m      map[string]any
+	dirty  bool
+}
+
+type codexInputMeta struct {
+	hasAdditional bool
+	hasWebSearch  bool
+	toolItems     []codexToolItem
+}
+
+func codexInputRaw(items []json.RawMessage) ([]json.RawMessage, codexInputMeta, bool) {
+	type itemScan struct {
+		isObj       bool
+		typ         string
+		role        string
+		callID      string
+		hasCallID   bool
+		callIDBound bool
+		hasID       bool
+		hasStatus   bool
+		name        string
+		hasName     bool
+	}
+	scans := make([]itemScan, len(items))
+	calls := map[string]string{}
+	var meta codexInputMeta
+
+	for i, raw := range items {
+		if len(raw) == 0 || raw[0] != '{' {
+			continue
+		}
+		var sc itemScan
+		sc.isObj = true
+		ok := forEachObjectField(raw, func(k string, v []byte) bool {
+			switch k {
+			case "type":
+				if s, ok := rawJSONString(v); ok {
+					sc.typ = s
+				}
+			case "role":
+				if s, ok := rawJSONString(v); ok {
+					sc.role = s
+				}
+			case "call_id":
+				if string(v) != "null" {
+					sc.hasCallID = true
+					if s, ok := rawJSONString(v); ok {
+						sc.callID = s
+					}
+				}
+			case "id":
+				sc.hasID = true
+			case "status":
+				sc.hasStatus = true
+			case "name":
+				if s, ok := rawJSONString(v); ok {
+					sc.name, sc.hasName = s, true
+				}
+			}
+			return true
+		})
+		if !ok {
+			return nil, meta, false
+		}
+		id := sc.callID
+		switch sc.typ {
+		case "function_call", "function_call_output", "local_shell_call", "local_shell_call_output", "custom_tool_call", "custom_tool_call_output", "tool_search_call", "tool_search_output":
+			if b := BoundCallID(id); b != id {
+				id = b
+				sc.callID = id
+				sc.callIDBound = true
+			}
+		}
+		switch sc.typ {
+		case "function_call":
+			calls[strings.TrimSpace(id)] = "function_call_output"
+		case "local_shell_call":
+			calls[strings.TrimSpace(id)] = "local_shell_call_output"
+		case "custom_tool_call":
+			calls[strings.TrimSpace(id)] = "custom_tool_call_output"
+		case "web_search_call":
+			meta.hasWebSearch = true
+		case "additional_tools":
+			meta.hasAdditional = true
+		}
+		scans[i] = sc
+	}
+
+	out := make([]json.RawMessage, 0, len(items))
+	for i, raw := range items {
+		sc := scans[i]
+		if !sc.isObj {
+			out = append(out, raw)
+			continue
+		}
+		if sc.typ == "item_reference" {
+			continue
+		}
+		if (sc.typ == "function_call_output" || sc.typ == "custom_tool_call_output") && (!sc.hasCallID || sc.callID == "") {
+			out = append(out, raw)
+			continue
+		}
+		isOrphan := false
+		switch sc.typ {
+		case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
+			want := calls[strings.TrimSpace(sc.callID)]
+			if !(want == sc.typ || sc.typ == "function_call_output" && want == "local_shell_call_output") {
+				isOrphan = true
+			}
+		}
+		dropStatus := sc.hasStatus && (sc.typ == "" || sc.typ == "message" || sc.typ == "reasoning")
+		fixRole := sc.role == "system" && (sc.typ == "" || sc.typ == "message")
+		fixCallName := (sc.typ == "function_call" || sc.typ == "custom_tool_call") && sc.hasName && CodexToolName(sc.name) != sc.name
+		isToolsItem := sc.typ == "additional_tools" || sc.typ == "tool_search_output"
+
+		if !sc.hasID && !dropStatus && !fixRole && !sc.callIDBound && !isOrphan && !fixCallName && !isToolsItem {
+			out = append(out, raw)
+			continue
+		}
+
+		var it map[string]any
+		if decodeUseNumber(raw, &it) != nil || it == nil {
+			return nil, meta, false
+		}
+		if sc.callIDBound {
+			it["call_id"] = sc.callID
+		}
+		delete(it, "id")
+		if dropStatus {
+			delete(it, "status")
+		}
+		if isOrphan {
+			it = orphanOutput(it, strings.TrimSpace(sc.callID))
+		}
+		if fixRole {
+			it["role"] = "developer"
+		}
+		if fixCallName {
+			it["name"] = CodexToolName(sc.name)
+		}
+		b, err := json.Marshal(it)
+		if err != nil {
+			return nil, meta, false
+		}
+		idx := len(out)
+		out = append(out, b)
+		if isToolsItem {
+			meta.toolItems = append(meta.toolItems, codexToolItem{outIdx: idx, typ: sc.typ, m: it})
+		}
+	}
+	return out, meta, true
+}
+
+func conversationKeyRaw(instructions string, items []json.RawMessage) string {
+	h := sha256.New()
+	h.Write([]byte(instructions))
+	user := false
+	for _, raw := range items {
+		var item any
+		if decodeUseNumber(raw, &item) != nil {
+			continue
+		}
+		b, _ := json.Marshal(item)
+		h.Write(b)
+		if it, _ := item.(map[string]any); it["role"] == "user" {
+			user = true
+			break
+		}
+	}
+	if !user {
+		return ""
+	}
+	s := hex.EncodeToString(h.Sum(nil))
+	return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:32]
+}
+
+func assembleCodexBody(rawTop map[string]json.RawMessage, outItems []json.RawMessage) []byte {
+	keys := make([]string, 0, len(rawTop)+1)
+	hasInput := false
+	for k := range rawTop {
+		if k == "input" {
+			hasInput = true
+		}
+		keys = append(keys, k)
+	}
+	if !hasInput {
+		keys = append(keys, "input")
+	}
+	slices.Sort(keys)
+
+	size := 2 // {}
+	inputSize := 2
+	for i, it := range outItems {
+		if i > 0 {
+			inputSize++
+		}
+		inputSize += len(it)
+	}
+	for i, k := range keys {
+		if i > 0 {
+			size++
+		}
+		size += len(k) + 3 // "k":
+		if k == "input" {
+			size += inputSize
+		} else {
+			size += len(rawTop[k])
+		}
+	}
+
+	out := make([]byte, 0, size+16)
+	out = append(out, '{')
+	for i, k := range keys {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		kb, _ := json.Marshal(k)
+		out = append(out, kb...)
+		out = append(out, ':')
+		if k == "input" {
+			out = append(out, '[')
+			for j, it := range outItems {
+				if j > 0 {
+					out = append(out, ',')
+				}
+				out = append(out, it...)
+			}
+			out = append(out, ']')
+		} else {
+			out = append(out, rawTop[k]...)
+		}
+	}
+	out = append(out, '}')
+	return out
+}
+
+func decodeUseNumber(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+func skipSpace(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+func skipString(b []byte, i int) (int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, false
+	}
+	i++
+	for i < len(b) {
+		q := bytes.IndexByte(b[i:], '"')
+		if q < 0 {
+			return 0, false
+		}
+		end := i + q
+		bs := 0
+		for j := end - 1; j >= i && b[j] == '\\'; j-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			return end + 1, true
+		}
+		i = end + 1
+	}
+	return 0, false
+}
+
+func skipValue(b []byte, i int) (int, bool) {
+	if i >= len(b) {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		return skipString(b, i)
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				var ok bool
+				i, ok = skipString(b, i)
+				if !ok {
+					return 0, false
+				}
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ' ', '\t', '\n', '\r', ',', '}', ']':
+				return i, true
+			}
+			i++
+		}
+		return i, true
+	}
+}
+
+func rawJSONString(v []byte) (string, bool) {
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+		return "", false
+	}
+	inner := v[1 : len(v)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return string(inner), true
+	}
+	var s string
+	if json.Unmarshal(v, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func forEachObjectField(b []byte, f func(key string, val []byte) bool) bool {
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return false
+	}
+	i = skipSpace(b, i+1)
+	if i >= len(b) {
+		return false
+	}
+	if b[i] == '}' {
+		return skipSpace(b, i+1) == len(b)
+	}
+	for {
+		kEnd, ok := skipString(b, i)
+		if !ok {
+			return false
+		}
+		key, ok := rawJSONString(b[i:kEnd])
+		if !ok {
+			return false
+		}
+		i = skipSpace(b, kEnd)
+		if i >= len(b) || b[i] != ':' {
+			return false
+		}
+		i = skipSpace(b, i+1)
+		vEnd, ok := skipValue(b, i)
+		if !ok {
+			return false
+		}
+		if !f(key, b[i:vEnd:vEnd]) {
+			return true
+		}
+		i = skipSpace(b, vEnd)
+		if i >= len(b) {
+			return false
+		}
+		if b[i] == '}' {
+			return skipSpace(b, i+1) == len(b)
+		}
+		if b[i] != ',' {
+			return false
+		}
+		i = skipSpace(b, i+1)
+	}
+}
+
+func splitJSONObject(b []byte) (map[string]json.RawMessage, bool) {
+	m := make(map[string]json.RawMessage, 16)
+	ok := forEachObjectField(b, func(k string, v []byte) bool {
+		m[k] = v
+		return true
+	})
+	if !ok {
+		return nil, false
+	}
+	return m, true
+}
+
+func splitJSONArray(b []byte) ([]json.RawMessage, bool) {
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '[' {
+		return nil, false
+	}
+	i = skipSpace(b, i+1)
+	if i >= len(b) {
+		return nil, false
+	}
+	if b[i] == ']' {
+		return []json.RawMessage{}, skipSpace(b, i+1) == len(b)
+	}
+	var out []json.RawMessage
+	for {
+		vEnd, ok := skipValue(b, i)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, b[i:vEnd:vEnd])
+		i = skipSpace(b, vEnd)
+		if i >= len(b) {
+			return nil, false
+		}
+		if b[i] == ']' {
+			return out, skipSpace(b, i+1) == len(b)
+		}
+		if b[i] != ',' {
+			return nil, false
+		}
+		i = skipSpace(b, i+1)
+	}
 }
 
 // InstructionsAfterInput says model is one OpenAI reads a request's

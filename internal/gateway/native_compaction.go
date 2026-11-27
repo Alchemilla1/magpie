@@ -51,12 +51,13 @@ func compactionTriggerIn(body []byte) bool {
 	if !bodyHas(body, `"compaction_trigger"`) {
 		return false
 	}
-	for _, it := range getIn(body, "input").Array() {
-		if it.Get("type").Str == "compaction_trigger" {
-			return true
+	return anyInputItem(body, func(it []byte) bool {
+		if !bytes.Contains(it, []byte(`"compaction_trigger"`)) {
+			return false
 		}
-	}
-	return false
+		t, ok := stringBytes(memberOrNil(it, "type"))
+		return ok && string(t) == "compaction_trigger"
+	})
 }
 
 // sealedCompactions are the encrypted_content of the compaction items in
@@ -67,6 +68,21 @@ func sealedCompactions(body []byte) []string {
 		return nil
 	}
 	var out []string
+	if inputItems(body, func(it []byte) bool {
+		if !bytes.Contains(it, []byte(`"compaction`)) {
+			return true
+		}
+		t, ok := stringBytes(memberOrNil(it, "type"))
+		if !ok || !slices.Contains(compactionKinds, string(t)) {
+			return true
+		}
+		if enc, ok := stringBytes(memberOrNil(it, "encrypted_content")); ok && len(enc) > 0 && !hasPrefix(enc, magpieCompaction) {
+			out = append(out, string(enc))
+		}
+		return true
+	}) {
+		return out
+	}
 	for _, it := range getIn(body, "input").Array() {
 		if !slices.Contains(compactionKinds, it.Get("type").Str) {
 			continue
@@ -157,13 +173,14 @@ func (s *Server) keepsCompaction(from provider.Protocol, p provider.Provider, mo
 	if compactionTriggerIn(body) {
 		return true
 	}
-	if len(sealedCompactions(body)) == 0 {
+	encs := sealedCompactions(body)
+	if len(encs) == 0 {
 		return false
 	}
 	if p.CompactsOn(model) {
 		return true
 	}
-	cp, ok := checkpointOf(body)
+	cp, ok := checkpointOfEncs(encs)
 	return ok && cp.Provider == p.ID
 }
 
@@ -286,7 +303,10 @@ func checkpointFor(enc string) (checkpointWriter, bool) {
 // checkpointOf is who sealed the latest compaction in a Responses
 // request's input that magpie knows the writer of.
 func checkpointOf(body []byte) (checkpointWriter, bool) {
-	encs := sealedCompactions(body)
+	return checkpointOfEncs(sealedCompactions(body))
+}
+
+func checkpointOfEncs(encs []string) (checkpointWriter, bool) {
 	if len(encs) == 0 {
 		return checkpointWriter{}, false
 	}

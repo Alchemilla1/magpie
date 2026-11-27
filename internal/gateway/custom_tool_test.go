@@ -228,3 +228,81 @@ func TestCustomToolRefusalWordings(t *testing.T) {
 		}
 	}
 }
+
+func TestHasCustomToolNoFullDecode(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"top-level", `{"tools":[{"type":"custom","name":"apply_patch"}],"input":[]}`, true},
+		{"namespace", `{"tools":[{"type":"namespace","name":"ns","tools":[{"type":"custom","name":"x"}]}],"input":[]}`, true},
+		{"input-tools", `{"tools":[],"input":[{"type":"additional_tools","tools":[{"type":"custom","name":"exec"}]}]}`, true},
+		{"text-only", `{"tools":[{"type":"function","name":"ls"}],"input":[{"type":"message","role":"user","content":"a \"custom\" string"}]}`, false},
+	}
+	for _, tc := range cases {
+		if got := hasCustomTool([]byte(tc.body)); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`{"model":"gpt-6","tools":[{"type":"function","name":"ls"}],"input":[`)
+	for i := range 200 {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"type":"message","role":"user","content":[{"type":"input_text","text":"custom text"}]}`)
+	}
+	sb.WriteString(`,{"type":"message","role":"user","content":"has \"custom\" word"}]}`)
+	body := []byte(sb.String())
+	allocs := testing.AllocsPerRun(5, func() {
+		if hasCustomTool(body) {
+			t.Fatal("unexpected custom tool")
+		}
+	})
+	if allocs > 10 {
+		t.Fatalf("hasCustomTool allocated %.0f times on a 200-item body", allocs)
+	}
+}
+
+func BenchmarkHasCustomToolLarge(b *testing.B) {
+	makeBody := func(customInTools bool) []byte {
+		var sb strings.Builder
+		if customInTools {
+			sb.WriteString(`{"model":"gpt-6","tools":[{"type":"custom","name":"apply_patch"}],"input":[`)
+		} else {
+			sb.WriteString(`{"model":"gpt-6","tools":[{"type":"function","name":"ls"}],"input":[`)
+		}
+		chunk := strings.Repeat("x", 600*1024)
+		for i := range 35 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`)
+			sb.WriteString(chunk)
+			sb.WriteString(`"}]}`)
+		}
+		sb.WriteString(`,{"type":"message","role":"user","meta":{"kind":"custom"},"content":"ok"}]}`)
+		return []byte(sb.String())
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"tool-present", true},
+		{"value-only", false},
+	} {
+		body := makeBody(tc.want)
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if got := hasCustomTool(body); got != tc.want {
+					b.Fatalf("got %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}

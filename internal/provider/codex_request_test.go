@@ -1,8 +1,13 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -504,5 +509,125 @@ func TestCodexClientSetting(t *testing.T) {
 	}
 	if h := sign(); !cli(h) {
 		t.Fatalf("back to the default: %v", h)
+	}
+}
+
+func TestCodexBodyFastMatchesSlow(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+
+	longID := strings.Repeat("a", 80)
+	sample := []byte(`{
+		"model":"gpt-6.2-sol",
+		"instructions":"You are Pi.",
+		"prompt_cache_key":"k1",
+		"service_tier":"fast",
+		"temperature":0.7,
+		"reasoning":{"effort":"ultra"},
+		"tools":[{"type":"function","name":"bad name!","parameters":{"type":"object","properties":{"x":{"oneOf":[{"type":"string"},{"type":"number"}]}}}}],
+		"input":[
+			{"type":"message","role":"system","content":"sys"},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+			{"type":"message","role":"assistant","id":"msg_1","status":"completed","content":[{"type":"output_text","text":"ok"}]},
+			{"type":"item_reference","id":"ref_1"},
+			{"type":"function_call","id":"fc_1","call_id":"` + longID + `","name":"bad name!","arguments":"{}"},
+			{"type":"function_call_output","call_id":"` + longID + `","output":"done"},
+			{"type":"function_call_output","call_id":"missing_call","output":"orphan"},
+			{"type":"function_call_output","output":"standalone"},
+			{"type":"web_search_call","id":"ws_1","status":"completed"}
+		]
+	}`)
+
+	fastOut := codexBody(sample)
+	slowOut := codexBodySlow(sample)
+	var fastMap, slowMap map[string]any
+	if err := json.Unmarshal(fastOut, &fastMap); err != nil {
+		t.Fatalf("fast invalid json: %v\n%s", err, fastOut)
+	}
+	if err := json.Unmarshal(slowOut, &slowMap); err != nil {
+		t.Fatalf("slow invalid json: %v", err)
+	}
+	fastNorm, _ := json.Marshal(fastMap)
+	slowNorm, _ := json.Marshal(slowMap)
+	if string(fastNorm) != string(slowNorm) {
+		t.Fatalf("codexBody diverged from codexBodySlow:\nfast: %s\nslow: %s", fastNorm, slowNorm)
+	}
+
+	// Unchanged message items should not be decoded/re-marshaled into map[string]any.
+	var sb strings.Builder
+	sb.WriteString(`{"model":"gpt-6.2-sol","prompt_cache_key":"k2","reasoning":{"effort":"high","summary":"auto"},"include":["reasoning.encrypted_content"],"input":[`)
+	for i := range 200 {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"type":"message","role":"user","content":[{"type":"input_text","text":"hello world"}]}`)
+	}
+	sb.WriteString(`]}`)
+	big := []byte(sb.String())
+	allocsFast := testing.AllocsPerRun(5, func() { _ = codexBody(big) })
+	allocsSlow := testing.AllocsPerRun(5, func() { _ = codexBodySlow(big) })
+	if allocsFast >= allocsSlow/5 {
+		t.Fatalf("codexBody allocs %.0f not substantially below full-decode %.0f", allocsFast, allocsSlow)
+	}
+}
+
+func benchCodexLargeBody(images, pairs int) []byte {
+	var sb strings.Builder
+	sb.WriteString(`{"model":"gpt-6.2-sol","stream":true,"store":false,"prompt_cache_key":"bench-thread","reasoning":{"effort":"high","summary":"auto"},"include":["reasoning.encrypted_content"],"tools":[{"type":"function","name":"exec","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],"input":[`)
+	idx := 0
+	var state uint32 = 0x12345678
+	for range images {
+		img := image.NewRGBA(image.Rect(0, 0, 600, 400))
+		half := len(img.Pix) / 2
+		for j := 0; j < half; j++ {
+			state ^= state << 13
+			state ^= state >> 17
+			state ^= state << 5
+			img.Pix[j] = byte(state)
+		}
+		var pngBuf bytes.Buffer
+		_ = png.Encode(&pngBuf, img)
+		b64 := base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+		if idx > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,%s","detail":"auto"}]}`, b64)
+		idx++
+	}
+	payload := strings.Repeat("func example() { return 42 }\n", 300)
+	for i := range pairs {
+		if idx > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"type":"function_call","call_id":"call_%d","name":"exec","arguments":"{\"cmd\":\"ls\"}"}`, i)
+		fmt.Fprintf(&sb, `,{"type":"function_call_output","call_id":"call_%d","output":%q}`, i, payload)
+		idx += 2
+	}
+	sb.WriteString(`]}`)
+	return []byte(sb.String())
+}
+
+func BenchmarkCodexBodyLarge(b *testing.B) {
+	b.Setenv("CODEX_HOME", b.TempDir())
+	b.Setenv("XDG_CACHE_HOME", b.TempDir())
+	for _, tc := range []struct {
+		name          string
+		images, pairs int
+	}{
+		{"text-4mb", 0, 400},
+		{"images-24mb", 35, 200},
+	} {
+		body := benchCodexLargeBody(tc.images, tc.pairs)
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				out := codexBody(body)
+				if len(out) == 0 {
+					b.Fatal("empty body")
+				}
+			}
+		})
 	}
 }

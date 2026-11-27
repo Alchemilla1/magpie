@@ -1091,3 +1091,44 @@ func TestForeignCompactionLeftOutOfAutoReview(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkSealedCompactionsLarge(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`{"model":"gpt-6.2-sol","stream":true,"input":[`)
+	chunk := strings.Repeat("A", 600*1024)
+	for i := range 35 {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`)
+		sb.WriteString(chunk)
+		sb.WriteString(`"}]}`)
+	}
+	sb.WriteString(`,{"type":"compaction","encrypted_content":"gAAAAB-sealed"}]}`)
+	body := []byte(sb.String())
+
+	b.Run("cold", func(b *testing.B) {
+		b.SetBytes(int64(len(body)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if got := sealedCompactions(body); len(got) != 1 {
+				b.Fatalf("got %d seals", len(got))
+			}
+		}
+	})
+	b.Run("held", func(b *testing.B) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		holdBody(ctx, body)
+		_, _ = longBody(body)
+		b.SetBytes(int64(len(body)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if got := sealedCompactions(body); len(got) != 1 {
+				b.Fatalf("got %d seals", len(got))
+			}
+		}
+	})
+}

@@ -657,3 +657,43 @@ func TestCodexAHeaderBehindExifIsCounted(t *testing.T) {
 		t.Errorf("a JPEG with its header behind %d KB of EXIF holds %d MB, want %d MB", len(exif)>>10, got>>20, want>>20)
 	}
 }
+
+func BenchmarkCodexImagesFitWarmLarge(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`{"model":"gpt-6.2-sol","stream":true,"input":[`)
+	var state uint32 = 0x12345678
+	for i := range 35 {
+		img := image.NewRGBA(image.Rect(0, 0, 600, 400))
+		half := len(img.Pix) / 2
+		for j := 0; j < half; j++ {
+			state ^= state << 13
+			state ^= state >> 17
+			state ^= state << 5
+			img.Pix[j] = byte(state)
+		}
+		var pngBuf bytes.Buffer
+		_ = png.Encode(&pngBuf, img)
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`)
+		sb.WriteString(base64.StdEncoding.EncodeToString(pngBuf.Bytes()))
+		sb.WriteString(`","detail":"auto"}]}`)
+	}
+	sb.WriteString(`]}`)
+	body := []byte(sb.String())
+
+	p := codexAccount()
+	// Warm the fit cache once before timing steady-state turns.
+	_ = codexImagesFit(p, provider.Responses, body)
+
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		out := codexImagesFit(p, provider.Responses, body)
+		if len(out) == 0 {
+			b.Fatal("empty body")
+		}
+	}
+}

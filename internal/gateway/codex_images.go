@@ -12,7 +12,6 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"math"
 	"runtime"
 	"slices"
@@ -20,8 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/tidwall/gjson"
+	"unsafe"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -50,38 +48,52 @@ func codexImagesFit(p provider.Provider, to provider.Protocol, body []byte) []by
 	// every image: in a Computer Use turn of 160 screenshots, gigabytes of
 	// JSON read for one request (fflake33, Discord).
 	var jobs []fitJob
-	getIn(body, "input").ForEach(func(_, item gjson.Result) bool {
-		if !strings.Contains(item.Raw, "input_image") {
+	baseAddr := uintptr(unsafe.Pointer(unsafe.SliceData(body)))
+	inputItems(body, func(item []byte) bool {
+		if len(item) == 0 || item[0] != '{' || !bytes.Contains(item, []byte("input_image")) {
 			return true
 		}
-		item.ForEach(func(key, parts gjson.Result) bool {
-			if key.Str != "content" && key.Str != "output" || !parts.IsArray() {
+		eachMember(item, func(k, parts []byte) bool {
+			if (!keyIs(k, "content") && !keyIs(k, "output")) || len(parts) == 0 || parts[0] != '[' || !bytes.Contains(parts, []byte("input_image")) {
 				return true
 			}
-			parts.ForEach(func(_, part gjson.Result) bool {
+			eachElement(parts, func(part []byte) bool {
+				if len(part) == 0 || part[0] != '{' || !bytes.Contains(part, []byte("input_image")) {
+					return true
+				}
 				// the part's members read once, not once for each
-				var kind, detail, url gjson.Result
-				part.ForEach(func(k, v gjson.Result) bool {
-					// the first of a key given twice, as Get reads it
+				var kindRaw, detailRaw, urlRaw []byte
+				eachMember(part, func(pk, pv []byte) bool {
 					switch {
-					case k.Str == "type" && !kind.Exists():
-						kind = v
-					case k.Str == "detail" && !detail.Exists():
-						detail = v
-					case k.Str == "image_url" && !url.Exists():
-						url = v
+					case kindRaw == nil && keyIs(pk, "type"):
+						kindRaw = pv
+					case detailRaw == nil && keyIs(pk, "detail"):
+						detailRaw = pv
+					case urlRaw == nil && keyIs(pk, "image_url"):
+						urlRaw = pv
 					}
 					return true
 				})
-				if kind.String() != "input_image" {
+				kind, ok := stringBytes(kindRaw)
+				if !ok || string(kind) != "input_image" || len(urlRaw) < 2 || urlRaw[0] != '"' {
 					return true
 				}
-				end := url.Index + len(url.Raw)
-				if url.Type != gjson.String || url.Index <= 0 || end > len(body) || string(body[url.Index:end]) != url.Raw || !strings.HasPrefix(url.Str, "data:") {
+				at := int(uintptr(unsafe.Pointer(unsafe.SliceData(urlRaw))) - baseAddr)
+				end := at + len(urlRaw)
+				if at <= 0 || end > len(body) {
 					return true
 				}
-				if limits, ok := codexImageLimits(detail.String()); ok {
-					jobs = append(jobs, fitJob{at: url.Index, end: end, url: url.Str, l: limits})
+				urlBytes, ok := stringBytes(urlRaw)
+				if !ok || !hasPrefix(urlBytes, "data:") {
+					return true
+				}
+				detail := ""
+				if db, ok := stringBytes(detailRaw); ok {
+					detail = string(db)
+				}
+				if limits, ok := codexImageLimits(detail); ok {
+					urlStr := unsafe.String(unsafe.SliceData(urlBytes), len(urlBytes))
+					jobs = append(jobs, fitJob{at: at, end: end, url: urlStr, l: limits})
 				}
 				return true
 			})
@@ -369,7 +381,7 @@ func fitKey(url string, l imageLimits) [32]byte {
 	binary.LittleEndian.PutUint64(n[:8], uint64(l.side))
 	binary.LittleEndian.PutUint64(n[8:], uint64(l.patches))
 	h.Write(n[:])
-	io.WriteString(h, url)
+	h.Write(unsafe.Slice(unsafe.StringData(url), len(url)))
 	var k [32]byte
 	h.Sum(k[:0])
 	return k

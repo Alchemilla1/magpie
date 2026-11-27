@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"strconv"
 	"unicode/utf8"
@@ -36,36 +37,46 @@ func hasCustomTool(body []byte) bool {
 	if !bodyHas(body, `"custom"`) {
 		return false
 	}
-	var m map[string]any
-	if json.Unmarshal(body, &m) != nil {
+	tools, found, ok := topMember(body, "tools")
+	if !ok {
 		return false
 	}
-	if customIn(m["tools"]) {
+	if found && customInRaw(tools) {
 		return true
 	}
-	items, _ := m["input"].([]any)
-	for _, it := range items {
-		if im, _ := it.(map[string]any); im != nil && customIn(im["tools"]) {
-			return true
-		}
-	}
-	return false
+	return anyInputItem(body, func(it []byte) bool {
+		return bytes.Contains(it, []byte(`"custom"`)) && customInRaw(memberOrNil(it, "tools"))
+	})
 }
 
-// customIn reports whether a list of tools has a custom one, a namespace's
-// included.
-func customIn(v any) bool {
-	tools, _ := v.([]any)
-	for _, t := range tools {
-		tm, _ := t.(map[string]any)
-		if tm == nil {
-			continue
-		}
-		if tm["type"] == "custom" || tm["type"] == "namespace" && customIn(tm["tools"]) {
+// customInRaw reports whether a JSON array of tools has a custom one, a
+// namespace's included.
+func customInRaw(arr []byte) bool {
+	if len(arr) == 0 || arr[0] != '[' || !bytes.Contains(arr, []byte(`"custom"`)) {
+		return false
+	}
+	found := false
+	eachElement(arr, func(t []byte) bool {
+		if len(t) == 0 || t[0] != '{' || !bytes.Contains(t, []byte(`"custom"`)) {
 			return true
 		}
-	}
-	return false
+		typ, ok := stringBytes(memberOrNil(t, "type"))
+		if !ok {
+			return true
+		}
+		switch string(typ) {
+		case "custom":
+			found = true
+			return false
+		case "namespace":
+			if customInRaw(memberOrNil(t, "tools")) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // customStream gives a custom tool's input as its call's arguments come,
